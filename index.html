@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quote whitener</title>
+<style>
+  :root { color-scheme: light dark; --line: #8886; --accent: #1f6f5c; }
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+  p { margin: 0 0 1.5rem; }
+  label { display: block; font-weight: 600; margin: 1.25rem 0 .4rem; }
+  textarea, input[type=file] { width: 100%; font: inherit; padding: .7rem; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+  textarea { min-height: 11rem; resize: vertical; }
+  button { margin-top: 1.25rem; font: inherit; font-weight: 600; padding: .65rem 1.2rem; border: 0; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #status { margin-top: 1.5rem; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; margin-top: .75rem; }
+  th, td { text-align: left; vertical-align: top; padding: .5rem .5rem .5rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  th:last-child, td:last-child { width: 8rem; }
+</style>
+</head>
+<body>
+<h1>Quote whitener</h1>
+<p>Turns the quote marks around the sentences you list white in a Word document. Your file stays in this browser and is not uploaded. The marks remain in the text and still appear when it is copied or selected.</p>
+<form id="form">
+  <label for="file">Word document (.docx)</label>
+  <input id="file" type="file" accept=".docx" required>
+  <label for="list">Sentences, one per line</label>
+  <textarea id="list" required placeholder='"The first sentence."&#10;"The second sentence."'></textarea>
+  <button id="go">Whiten quotes and download</button>
+</form>
+<div id="status" role="status"></div>
+<table id="report" hidden><thead><tr><th>Sentence</th><th>Result</th></tr></thead><tbody></tbody></table>
+<script src="vendor/jszip.min.js"></script>
+<script src="whiten.js"></script>
+<script>
+  const $ = id => document.getElementById(id);
+  $('form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const file = $('file').files[0];
+    const body = $('report').tBodies[0];
+    body.replaceChildren();
+    $('report').hidden = true;
+    const sentences = QuoteWhitener.parseSentences($('list').value);
+    if (!sentences.length) { $('status').textContent = 'Add at least one sentence.'; return; }
+    $('go').disabled = true;
+    $('status').textContent = 'Working…';
+    try {
+      const { bytes, results } = await QuoteWhitener.whitenDocx(await file.arrayBuffer(), sentences);
+      for (const r of results) {
+        const row = body.insertRow();
+        row.insertCell().textContent = r.sentence;
+        row.insertCell().textContent = r.count ? `Changed (${r.count})` : 'Not found';
+      }
+      $('report').hidden = false;
+      const found = results.filter(r => r.count).length;
+      if (found) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }));
+        a.download = file.name.replace(/\.docx$/i, '') + '-white-quotes.docx';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        $('status').textContent = `Downloaded ${a.download}. ${found} of ${results.length} sentences found.`;
+      } else {
+        $('status').textContent = 'None of the sentences were found inside quote marks, so no file was made.';
+      }
+    } catch (err) {
+      $('status').textContent = 'Could not process this file. ' + err.message;
+    } finally {
+      $('go').disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
