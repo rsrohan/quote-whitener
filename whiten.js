@@ -113,7 +113,105 @@
 
   const allText = doc => Array.from(doc.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('');
 
-  function processXml(xml, sentences, counts, env) {
+  // ---- Reasons for "Not found". Only used to explain a miss, never to change the document. ----
+  const ZERO_WIDTH = /[\u00AD\u200B-\u200D\u2060\uFEFF]/g;
+  const isWordChar = c => !!c && /[\p{L}\p{N}]/u.test(c);
+  const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  function looseRegex(sentence, chars, flags) {
+    let core = normalize(sentence);
+    if (chars) core = core.replace(ZERO_WIDTH, '');
+    core = core.trim().replace(chars ? /[\s.,;:!?\u2026]+$/ : /[\s.,;:!?]+$/, '') || core.trim();
+    let body = core.split(/\s+/).map(escapeRe).join('\\s+');
+    if (chars) {
+      body = body.replace(/\u2026|(?:\\\.){3}/g, '(?:\u2026|\\.{3})')
+        .replace(/[-\u2012-\u2015\u2212]/g, '[-\u2012-\u2015\u2212]')
+        .replace(new RegExp(Q, 'g'), Q);
+    }
+    return new RegExp(body, flags);
+  }
+
+  // How the text at [start, end) is quoted: 'quoted', 'part', 'other', 'oneSide' or 'none'.
+  function quoteStatus(text, start, end) {
+    const before = text.slice(0, start), after = text.slice(end);
+    const open = new RegExp(`${Q}\\s*$`).test(before);
+    const close = new RegExp(`^[\\s.,;:!?\u2026]*${Q}`).test(after);
+    if (open && close) return 'quoted';
+    if (/['\u2039\u203A\u00AB\u00BB\u201A]\s*$/.test(before) && /^[\s.,;:!?\u2026]*['\u2039\u203A\u00AB\u00BB]/.test(after)) return 'other';
+    const marks = before.match(new RegExp(Q, 'g')) || [];
+    const last = marks[marks.length - 1];
+    const inside = last === '"' ? marks.filter(m => m === '"').length % 2 === 1 : !!last && last !== '\u201D';
+    if (inside && new RegExp(Q).test(after)) return 'part';
+    return open || close ? 'oneSide' : 'none';
+  }
+
+  function bestStatus(paras, sentence, chars, ignoreCase) {
+    const order = ['quoted', 'part', 'other', 'oneSide', 'none'];
+    const re = looseRegex(sentence, chars, ignoreCase ? 'gi' : 'g');
+    let best = null;
+    for (const p of paras) {
+      const text = chars ? normalize(p.text).replace(ZERO_WIDTH, '') : normalize(p.text);
+      for (const m of text.matchAll(re)) {
+        const end = m.index + m[0].length;
+        if ((isWordChar(m[0][0]) && isWordChar(text[m.index - 1])) ||
+            (isWordChar(m[0][m[0].length - 1]) && isWordChar(text[end]))) continue;
+        const s = quoteStatus(text, m.index, end);
+        if (!best || order.indexOf(s) < order.indexOf(best)) best = s;
+      }
+    }
+    return best;
+  }
+
+  const wordsOf = s => normalize(s).toLowerCase().match(/[\p{L}\p{N}']+/gu) || [];
+
+  // The passage sharing the most words with the sentence, if it is close enough.
+  function mostSimilar(paras, sentence) {
+    const want = wordsOf(sentence);
+    if (want.length < 3) return null;
+    let best = null, bestScore = 0.7;
+    for (const p of paras) {
+      const pieces = p.text.split(new RegExp(Q)).concat(p.text.match(/[^.!?]+[.!?]*/g) || []);
+      for (const piece of pieces) {
+        const have = wordsOf(piece);
+        const left = new Map();
+        have.forEach(w => left.set(w, (left.get(w) || 0) + 1));
+        let common = 0;
+        for (const w of want) if (left.get(w)) { common++; left.set(w, left.get(w) - 1); }
+        const score = 2 * common / (want.length + have.length);
+        if (score > bestScore) { bestScore = score; best = piece.trim(); }
+      }
+    }
+    return best && best.length > 200 ? best.slice(0, 200) + '\u2026' : best;
+  }
+
+  const QUOTE_REASONS = {
+    part: 'It is only part of a longer quote. List everything between the quote marks on one line.',
+    other: 'It uses single or other quote marks. Only double quote marks are changed.',
+    oneSide: 'It has a double quote mark on one side only.',
+    none: 'It is in the document, but without quote marks around it.'
+  };
+
+  function explainMiss(sentence, paras) {
+    const passes = [
+      [false, false, ''],
+      [false, true, 'Capital letters differ from the document.'],
+      [true, false, 'Dashes, dots or inner quote marks differ from the document.'],
+      [true, true, 'Capital letters and dashes, dots or inner quote marks differ from the document.']
+    ];
+    for (const [chars, ignoreCase, difference] of passes) {
+      const status = bestStatus(paras, sentence, chars, ignoreCase);
+      if (status) return [difference, QUOTE_REASONS[status]].filter(Boolean).join(' ');
+    }
+    const parts = new Map();
+    for (const p of paras) parts.set(p.part, (parts.get(p.part) || '') + ' ' + p.text);
+    const joined = Array.from(parts.values(), text => ({ text }));
+    if (bestStatus(joined, sentence, true, true)) return 'It runs across two or more paragraphs. A quote must sit within one paragraph.';
+    const similar = mostSimilar(paras, sentence);
+    if (similar) return `The wording differs. Similar text in the document: ${similar}`;
+    return 'This text is not in the document. Check for a sentence split over two lines, a number at the start, or text inside an image or comment.';
+  }
+
+  function processXml(xml, sentences, counts, env, paras, part) {
     xml = xml.replace(/^\uFEFF/, '');
     const doc = new env.DOMParser().parseFromString(xml, 'application/xml');
     if (doc.getElementsByTagName('parsererror').length) throw new Error('The document contains XML that could not be read.');
@@ -122,7 +220,9 @@
     let changed = false;
     for (const p of Array.from(doc.getElementsByTagNameNS(W, 'p'))) {
       const chars = paragraphChars(p);
-      const text = normalize(chars.map(c => c.ch).join(''));
+      const raw = chars.map(c => c.ch).join('');
+      const text = normalize(raw);
+      if (!inFallback(p)) paras.push({ part, text: raw });
       const marks = new Set();
       regexes.forEach((re, k) => {
         for (const m of text.matchAll(re)) {
@@ -146,12 +246,16 @@
     const zip = await env.JSZip.loadAsync(data);
     if (!zip.file('word/document.xml')) throw new Error('This is not a Word .docx file.');
     const counts = sentences.map(() => 0);
+    const paras = [];
     for (const name of Object.keys(zip.files).filter(n => PARTS.test(n))) {
-      const out = processXml(await zip.file(name).async('string'), sentences, counts, env);
+      const out = processXml(await zip.file(name).async('string'), sentences, counts, env, paras, name);
       if (out !== null) zip.file(name, out, { date: zip.files[name].date });
     }
     const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
-    return { bytes, results: sentences.map((sentence, i) => ({ sentence, count: counts[i] })) };
+    const results = sentences.map((sentence, i) => counts[i]
+      ? { sentence, count: counts[i] }
+      : { sentence, count: 0, reason: explainMiss(sentence, paras) });
+    return { bytes, results };
   }
 
   const api = { parseSentences, whitenDocx };

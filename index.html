@@ -19,7 +19,8 @@
   #status { margin-top: 1.5rem; font-weight: 600; }
   table { width: 100%; border-collapse: collapse; margin-top: .75rem; }
   th, td { text-align: left; vertical-align: top; padding: .5rem .5rem .5rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-  th:last-child, td:last-child { width: 8rem; }
+  th:last-child, td:last-child { width: 50%; }
+  .reason { font-size: .875rem; opacity: .8; }
 </style>
 </head>
 <body>
@@ -53,7 +54,14 @@
       for (const r of results) {
         const row = body.insertRow();
         row.insertCell().textContent = r.sentence;
-        row.insertCell().textContent = r.count ? `Changed (${r.count})` : 'Not found';
+        const cell = row.insertCell();
+        cell.textContent = r.count ? `Changed (${r.count})` : 'Not found';
+        if (r.reason) {
+          const reason = document.createElement('div');
+          reason.className = 'reason';
+          reason.textContent = r.reason;
+          cell.append(reason);
+        }
       }
       $('report').hidden = false;
       const found = results.filter(r => r.count).length;
